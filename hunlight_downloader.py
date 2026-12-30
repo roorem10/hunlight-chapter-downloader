@@ -7,9 +7,11 @@ or pass a series URL (with --all or --chapters) or chapter URLs for command-line
 
 import argparse
 from html.parser import HTMLParser
+from http.client import HTTPException
 from pathlib import Path
 import queue
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -23,8 +25,9 @@ EXAMPLES = (
     "https://hunlightcomics.com/m/the-exiled-alchemist-saves-the-world-with-adult-toys/chapter-58/",
 )
 EXAMPLE_SERIES = "https://hunlightcomics.com/m/the-exiled-alchemist-saves-the-world-with-adult-toys/"
-USER_AGENT = "Mozilla/5.0 (compatible; HunlightChapterDownloader/1.0)"
+USER_AGENT = "Mozilla/5.0 (compatible; HunlightChapterDownloader/1.1)"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+ATTEMPTS = 3
 
 
 class ChapterImages(HTMLParser):
@@ -36,12 +39,15 @@ class ChapterImages(HTMLParser):
         if tag != "img":
             return
         attr = dict(attrs)
-        if "wp-manga-chapter-img" not in attr.get("class", "").split():
+        if "wp-manga-chapter-img" not in (attr.get("class") or "").split():
             return
         # Madara/WP-manga sometimes moves the image URL into a lazy-load field.
-        value = attr.get("data-src") or attr.get("data-lazy-src") or attr.get("src")
-        if value:
-            self.urls.append(value.strip())
+        for field in ("data-src", "data-lazy-src", "src"):
+            value = (attr.get(field) or "").strip()
+            if value:
+                self.urls.append(value)
+                return
+        raise ValueError("A reader page has no image URL. Refusing to save an incomplete chapter.")
 
 
 class ChapterLinks(HTMLParser):
@@ -56,17 +62,17 @@ class ChapterLinks(HTMLParser):
                 self.urls.append(href.strip())
 
 
-def fetch(url, referer=None, data=None):
+def fetch(url, referer=None, data=None, *, attempts=ATTEMPTS):
     headers = {"User-Agent": USER_AGENT}
     if referer:
         headers["Referer"] = referer
     last_error = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             return urlopen(Request(url, data=data, headers=headers), timeout=35)
-        except Exception as exc:
+        except (OSError, HTTPException) as exc:
             last_error = exc
-            if attempt < 2:
+            if attempt + 1 < attempts:
                 time.sleep(attempt + 1)
     raise RuntimeError(f"Could not fetch {url}: {last_error}")
 
@@ -76,11 +82,13 @@ def url_parts(url):
     if parsed.scheme != "https" or parsed.hostname not in {"hunlightcomics.com", "www.hunlightcomics.com"}:
         raise ValueError("Enter a public https://hunlightcomics.com series or chapter URL.")
     path = unquote(parsed.path)
-    match = re.fullmatch(r"/m/([a-zA-Z0-9][a-zA-Z0-9-]*)(?:/chapter-([0-9]+(?:\.[0-9]+)?))?/?", path)
+    match = re.fullmatch(r"/m/([a-zA-Z0-9][a-zA-Z0-9-]*)(?:/chapter-([0-9]+(?:[.-][0-9]+)?))?/?", path)
     if not match:
         raise ValueError(f"Expected a Hunlight series or chapter URL: {url}")
     series = re.sub(r"[<>:\"/\\|?*\x00-\x1f]", "", match.group(1).replace("-", " ")).strip()
-    return series, match.group(2), match.group(1)
+    # Preserve the actual link for requests. Only normalize the displayed number.
+    chapter = match.group(2)
+    return series, chapter.replace("-", ".") if chapter else None, match.group(1)
 
 
 def chapter_parts(url):
@@ -104,7 +112,7 @@ def series_chapters(series_url):
     result = []
     seen = set()
     for raw in parser.urls:
-        url = urljoin(series_url, raw)
+        url = urljoin(f"https://hunlightcomics.com/m/{slug}/", raw)
         try:
             _, number, found_slug = url_parts(url)
         except ValueError:
@@ -115,6 +123,21 @@ def series_chapters(series_url):
     if not result:
         raise RuntimeError("No chapter links found. The website's chapter listing may have changed.")
     return result
+
+
+def page_filename(path):
+    """Keep flat Hunlight filenames, including prefixes, safe on Windows."""
+    name = unquote(path.rsplit("/", 1)[-1])
+    if (len(name) > 255 or Path(name).suffix.lower() not in IMAGE_EXTENSIONS
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.() -]*", name)
+            or ".." in name
+            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name.split(".")[0].strip(), re.I)):
+        raise ValueError(f"Unexpected page filename: {name}")
+    return name
+
+
+def is_end_card(name):
+    return re.search(r"(?:^|[-_])999$", Path(name).stem) is not None
 
 
 def image_urls(chapter_url):
@@ -128,68 +151,94 @@ def image_urls(chapter_url):
     for raw in parser.urls:
         url = urljoin(chapter_url, raw)
         parsed = urlparse(url)
-        filename = unquote(Path(parsed.path).name)
         if parsed.scheme != "https" or parsed.hostname not in {"hunlightcomics.com", "www.hunlightcomics.com"}:
             raise ValueError(f"Unexpected image host: {url}")
-        if Path(filename).suffix.lower() not in IMAGE_EXTENSIONS or not re.fullmatch(r"[0-9]+\.(?:jpe?g|png|webp|gif)", filename, re.I):
-            raise ValueError(f"Unexpected page filename: {filename}")
-        if filename in seen:
+        filename = page_filename(parsed.path)
+        if filename.casefold() in seen:
             raise ValueError(f"Duplicate page filename: {filename}")
-        seen.add(filename)
+        seen.add(filename.casefold())
         result.append((filename, url))
     if not result:
-        raise RuntimeError("No chapter images found. The website layout may have changed.")
+        raise RuntimeError(f"No reader images found at {chapter_url}. Check whether the public reader has pages.")
     return result
 
 
 def is_image(path):
+    """Check common signatures and end markers, including cached files."""
     try:
         with open(path, "rb") as f:
             head = f.read(12)
-        return (head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG\r\n\x1a\n")
-                or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
-                or head.startswith((b"GIF87a", b"GIF89a")))
+            size = f.seek(0, 2)
+            if size < 16:
+                return False
+            f.seek(-16, 2)
+            tail = f.read(16)
+        if head.startswith(b"\xff\xd8\xff"):
+            return tail.rstrip(b"\x00\r\n \t").endswith(b"\xff\xd9")
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            return tail.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return size == int.from_bytes(head[4:8], "little") + 8
+        return head.startswith((b"GIF87a", b"GIF89a")) and tail.endswith(b";")
     except OSError:
         return False
 
 
-def download_image(url, target, chapter_url):
-    if is_image(target):
-        return "cached"
+def save_page(url, target, chapter_url):
+    # Retry the entire transfer, not just opening a connection. The server
+    # sometimes returns HTTP 200 with image/jpeg and a zero-byte body.
     temp = None
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".page-", delete=False) as f:
             temp = Path(f.name)
-            with fetch(url, referer=chapter_url) as response:
+            with fetch(url, referer=chapter_url, attempts=1) as response:
                 content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
                 if content_type and not content_type.startswith("image/"):
-                    raise RuntimeError(f"Unexpected response ({content_type}) for {url}")
+                    raise RuntimeError(f"Unexpected response ({content_type})")
+                expected = response.headers.get("Content-Length", "").strip()
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
                     f.write(chunk)
+                if not f.tell():
+                    raise RuntimeError("The server returned an empty image (0 bytes)")
+                if expected.isdecimal() and f.tell() != int(expected):
+                    raise RuntimeError(f"Received {f.tell()} bytes, expected {expected}")
         if not is_image(temp):
-            raise RuntimeError(f"Downloaded data is not a recognized image: {url}")
+            raise RuntimeError("Invalid or truncated image")
         temp.replace(target)
-        return "saved"
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+def download_image(url, target, chapter_url, progress=print):
+    if is_image(target):
+        return "cached"
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            save_page(url, target, chapter_url)
+            return "saved"
+        except (RuntimeError, HTTPException, OSError) as exc:
+            if attempt == ATTEMPTS:
+                raise RuntimeError(f"{target.name} failed after {attempt} attempts: {exc}") from exc
+            progress(f"Retrying {target.name} ({attempt + 1}/{ATTEMPTS}): {exc}")
+            time.sleep(attempt)
 
 
 def download_chapter(url, destination, omit_end_card=False, progress=print):
     series, chapter = chapter_parts(url)
     pages = image_urls(url)
     if omit_end_card:
-        pages = [(name, source) for name, source in pages if Path(name).stem != "999"]
+        pages = [(name, source) for name, source in pages if not is_end_card(name)]
     if not pages:
         raise RuntimeError("No pages remain after filtering the end card.")
     root = Path(destination).expanduser() / series
     folder = root / f"Chapter {chapter}"
     folder.mkdir(parents=True, exist_ok=True)
     for index, (name, source) in enumerate(pages, 1):
-        status = download_image(source, folder / name, url)
+        status = download_image(source, folder / name, url, progress)
         progress(f"Chapter {chapter}: {index}/{len(pages)} {name} ({status})")
 
     archive = root / f"Chapter {chapter}.zip"
@@ -209,6 +258,23 @@ def download_chapter(url, destination, omit_end_card=False, progress=print):
             temp.unlink(missing_ok=True)
     progress(f"Ready: {archive} ({len(pages)} images)")
     return archive
+
+
+def download_batch(urls, destination, omit_end_card=False, progress=print):
+    """Keep valid pages for resume and give each remaining chapter a chance."""
+    failures = []
+    for url in urls:
+        try:
+            download_chapter(url, destination, omit_end_card, progress)
+        except (ValueError, RuntimeError, OSError, HTTPException, zipfile.BadZipFile) as exc:
+            message = f"{url} - {exc}"
+            failures.append(message)
+            progress(f"FAILED: {message}")
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)} of {len(urls)} chapters failed. Saved pages can be reused. "
+            "Check the log and retry the failed links.\n" + "\n".join(failures[:3])
+        )
 
 
 def run_gui():
@@ -291,7 +357,7 @@ def run_gui():
                 else:
                     set_busy(False)
                     if value:
-                        messagebox.showerror("Download stopped", value)
+                        messagebox.showerror("Download incomplete", value)
                     else:
                         messagebox.showinfo("Finished", "All chapter ZIP files are ready.")
         except queue.Empty:
@@ -344,8 +410,7 @@ def run_gui():
         set_busy(True)
         def worker():
             try:
-                for url in urls:
-                    download_chapter(url, destination, skip_end_card, lambda s: events.put(("log", s)))
+                download_batch(urls, destination, skip_end_card, lambda s: events.put(("log", s)))
                 events.put(("done", None))
             except Exception as exc:
                 events.put(("done", str(exc)))
@@ -365,14 +430,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("urls", nargs="*", help="Public Hunlight series or chapter URLs; omit to open the desktop window")
     parser.add_argument("-o", "--output", default=str(Path.home() / "Downloads" / "Hunlight Chapters"))
-    parser.add_argument("--omit-end-card", action="store_true", help="Exclude 999.jpg from output")
+    parser.add_argument("--omit-end-card", action="store_true", help="Exclude 999 end cards, including prefixed filenames")
     parser.add_argument("--list", action="store_true", help="List available chapters or chapter images without downloading")
     parser.add_argument("--all", action="store_true", help="Download every chapter when a series URL is supplied")
-    parser.add_argument("--chapters", help="Comma-separated chapter numbers to download from a series URL, e.g. 57,58")
+    parser.add_argument("--chapters", help="Comma-separated chapter numbers from a series URL, e.g. 39,39.5")
     args = parser.parse_args()
     if not args.urls:
         run_gui()
         return
+    pending = []
     for url in args.urls:
         _, chapter, _ = url_parts(url)
         if chapter is None:
@@ -383,22 +449,27 @@ def main():
                     print("Use --all or --chapters 57,58 to download, or run without URLs for the chapter picker.")
                 continue
             if args.chapters:
-                wanted = {n.strip() for n in args.chapters.split(",")}
+                wanted = {n.strip().replace("-", ".") for n in args.chapters.split(",")}
                 if "" in wanted or not wanted.issubset({n for n, _ in available}):
                     parser.error("--chapters contains a number that is not in this series")
                 available = [(n, link) for n, link in available if n in wanted]
-            for _, link in available:
-                download_chapter(link, args.output, args.omit_end_card)
+            pending.extend(link for _, link in available)
         elif args.list:
             series, chapter = chapter_parts(url)
             pages = image_urls(url)
             if args.omit_end_card:
-                pages = [(n, u) for n, u in pages if Path(n).stem != "999"]
+                pages = [(n, u) for n, u in pages if not is_end_card(n)]
             print(f"{series} — Chapter {chapter}: {len(pages)} pages")
             print(" ".join(n for n, _ in pages))
         else:
-            download_chapter(url, args.output, args.omit_end_card)
+            pending.append(url)
+    if pending:
+        download_batch(pending, args.output, args.omit_end_card)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, HTTPException, zipfile.BadZipFile) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)

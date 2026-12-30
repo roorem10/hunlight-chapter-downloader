@@ -11,7 +11,7 @@ A small Python app that downloads publicly accessible chapter images from [Hunli
 - Python 3.9 or newer
 - Tkinter for the desktop window (included with a standard Python installation on Windows)
 
-The downloader uses only Python's standard library; there are no packages to install with `pip`.
+The downloader uses only Python's standard library. No extra packages are required.
 
 ## Run on Windows
 
@@ -27,7 +27,7 @@ The `.pyw` file contains readable Python source code, just like the `.py` file. 
 3. Choose a destination folder if you do not want to use the default `Downloads/Hunlight Chapters` folder.
 4. Check **Omit the 999 end card** if you want to exclude that page. It is included by default.
 
-The window opens with a sample series link already filled in. Replace it with the series you want.
+The window opens with a sample series link already filled in. Replace it with the series you want. A link ending in `chapter-39-5/` appears as **Chapter 39.5**. Paste Hunlight's original link when using a direct URL.
 
 ## Command-line examples
 
@@ -40,6 +40,9 @@ python hunlight_downloader.py --list "https://hunlightcomics.com/m/<series-slug>
 # Download selected chapters
 python hunlight_downloader.py --chapters 57,58 "https://hunlightcomics.com/m/<series-slug>/"
 
+# Include a decimal chapter (39-5 also works in the selection)
+python hunlight_downloader.py --chapters 39,39.5 "https://hunlightcomics.com/m/<series-slug>/"
+
 # Download the entire series, omitting the end card
 python hunlight_downloader.py --all --omit-end-card "https://hunlightcomics.com/m/<series-slug>/"
 
@@ -51,7 +54,7 @@ On Windows, `py -3` can be used in place of `python`. Use `-o "path/to/folder"` 
 
 ## Saved files
 
-Each chapter gets an image folder and a ZIP file:
+Each completed chapter gets an image folder and a ZIP file.
 
 ```text
 Hunlight Chapters/
@@ -63,11 +66,27 @@ Hunlight Chapters/
     └── Chapter 57.zip
 ```
 
-The ZIP contains only the chapter's numbered images, in website order, without an extra parent folder. The program checks existing images before downloading them again and verifies each ZIP after creating it. Page names and extensions come from the site, so the example above may differ from a given chapter.
+The ZIP contains the page images in reader order, with no parent folder. The downloader keeps the site's filenames, including prefixes and merged page names such as `i-126.jpg` and `014-015.jpg`. The end-card option filters `999.jpg`, `i-999.jpg`, `p_999.png` and similar names wherever they appear. It leaves previously saved files in the image folder.
+
+## Incomplete downloads and retries
+
+The app checks file signatures, common end markers and the response length when provided. It tries a failed image up to three times. If a page still fails or the reader supplies no images, the log shows the chapter URL and error. The next selected chapter can still download. The command line returns a nonzero status if any selected chapter fails.
+
+Retry the failed links with the same destination to reuse valid pages. The app checks ZIP contents and order before replacing an archive. A failed attempt keeps the previous ZIP, if any. If the source itself has missing images, check the reader and retry later.
+
+## Testing
+
+Run `python -m unittest -v` from the project folder. The tests run offline. For a live check that lists pages without saving them, run the following command.
+
+```shell
+python hunlight_downloader.py --list "https://hunlightcomics.com/m/the-strongest-earthbound-spirit-and-the-guy-with-no-spiritual-sense/chapter-39-5/"
+```
+
+The two Python entry points are standalone copies. Keep them identical when editing. The test suite checks this.
 
 ## Scope
 
-The app reads publicly accessible series and chapter pages from `hunlightcomics.com`. It makes local archives for you to review; it does not automate posting to another site. If Hunlight changes its page structure, chapter discovery or downloads may need an update. Please respect the source site's rules and the rights of the original creators and translation groups when using or sharing downloaded pages. Do not commit downloaded chapter images or ZIPs to this repository.
+The app reads publicly accessible series and chapter pages from `hunlightcomics.com`. It saves local archives for you to review. If Hunlight changes its page structure, chapter discovery or downloads may need an update. Please respect the source site's rules and the rights of the original creators and translation groups when using or sharing downloaded pages. Do not commit downloaded chapter images or ZIPs to this repository.
 
 ## License
 
